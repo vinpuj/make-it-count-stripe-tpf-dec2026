@@ -1,53 +1,121 @@
 # ExportSync India
 
-Indian exporter creates an order, runs a pre-flight check, sends a Stripe Checkout link in USD, GBP or EUR. When the buyer pays, a signed webhook marks the order PAID, generates a GST export invoice and matches the payment for FIRC reconciliation.
+Get paid in USD, GBP or EUR, with the export paperwork done when the money lands.
 
-## Folder structure
+Built for the Stripe x The Product Folks "Make it Count" hackathon, Bengaluru, 13 Dec 2026.
 
-```
-src/app/page.tsx                       Dashboard: order form, orders table, live webhook log
-src/app/order/[id]/page.tsx            Printable export invoice + FIRC reconciliation panel
-src/app/api/orders/route.ts            GET list, POST create (runs pre-flight)
-src/app/api/orders/[id]/route.ts       GET one order + payment
-src/app/api/orders/[id]/sync/route.ts  Fallback: pull session from Stripe if webhook missed
-src/app/api/checkout_sessions/route.ts POST create Checkout Session, save to store, return url
-src/app/api/webhooks/route.ts          Verifies signature on raw body, handles checkout.session.completed
-src/lib/compliance.ts                  Pre-flight rules, FX, fee, invoice numbers (pure)
-src/lib/store.ts                       Upstash Redis (KV) with in-memory fallback
-src/lib/payments.ts                    Idempotent paid-session handler shared by webhook and sync
-src/lib/stripe.ts                      Stripe client (refuses live keys)
-```
+## The problem
 
-## 1. Run locally (about 5 minutes)
+An Indian agency bills a client in the US, gets paid, and then the real work starts.
 
-1. Install Node 18.17 or newer. Install the Stripe CLI and run `stripe login`.
-2. In this folder: `npm install`
-3. Copy `.env.example` to `.env.local` and set `STRIPE_SECRET_KEY` (sk_test_...). Leave KV vars blank, the app then uses memory.
-4. Terminal A: `npm run stripe:listen`. Copy the `whsec_...` it prints into `STRIPE_WEBHOOK_SECRET` in `.env.local`.
-5. Terminal B: `npm run dev`, open http://localhost:3000
-6. Create an order, click Generate Payment Link, pay with 4242 4242 4242 4242, any future date and CVC, any name and address.
-7. Watch the webhook log on the dashboard, then open Invoice and FIRC.
+- Someone creates the payment link in one tool and the export invoice by hand in another, with the right GSTIN, IEC, LUT declaration and INR equivalent.
+- Someone checks the RBI purpose code and whether the supply qualifies as an export under LUT. A wrong code or a missing declaration means questions later.
+- Days after the money arrives, someone matches the payment to the invoice, chases the bank for the remittance advice and FIRC, and keeps the file ready for the audit.
+- Most agencies hand this to a Chartered Accountant, so every foreign payment adds a fee and a round trip of emails, screenshots and spreadsheets.
 
-Restart `npm run dev` after editing `.env.local`.
+The work is repetitive and rule-based, and it sits between the payment and the books. It gets done late, done wrong, or billed by the hour.
 
-## 2. Deploy to Vercel
+## What it does and who it's for
 
-1. Push the folder to a GitHub repo and import it in Vercel.
-2. Vercel Dashboard > Storage > add an Upstash Redis database from the Marketplace and connect it to the project. This injects `KV_REST_API_URL` and `KV_REST_API_TOKEN` (and possibly `UPSTASH_REDIS_REST_*`, both are read). Vercel KV itself was retired and migrated to Upstash Redis, so this is the current equivalent.
-3. Project Settings > Environment Variables: add `STRIPE_SECRET_KEY`. Add `STRIPE_WEBHOOK_SECRET` after step 4.
-4. Deploy, then do the webhook setup below, then redeploy once so the secret is picked up.
+ExportSync India turns a foreign payment into a finished export file. The agency creates an order, a pre-flight check catches errors before the link goes out, and the client pays through Stripe Checkout in USD, GBP or EUR. When the payment lands, a signed Stripe webhook generates the GST export invoice, matches payment to invoice and purpose code for bank reconciliation, and alerts the team on Slack. The CA reviews a finished, matched file instead of building it from scratch.
 
-## 3. Stripe webhook against the live URL
+It is built for Indian IT and services agencies that bill foreign clients every month and pay a CA to assemble the paperwork.
 
-1. Stripe Dashboard (test mode) > Developers > Webhooks > Add endpoint.
-2. URL: `https://YOUR-APP.vercel.app/api/webhooks`
-3. Events: `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
-4. Copy the Signing secret (whsec_...) into Vercel as `STRIPE_WEBHOOK_SECRET` and redeploy.
+## The flow
+
+1. The exporter creates an order: client, country, amount, currency, RBI purpose code, IEC, LUT.
+2. A pre-flight check flags problems before any link goes out (invalid IEC, missing purpose code, missing LUT, currency that does not fit the buyer's country).
+3. "Generate Payment Link" creates a Stripe Checkout Session in the buyer's currency.
+4. The buyer pays by card on Stripe's hosted page.
+5. Stripe sends `checkout.session.completed` to `/api/webhooks`. The app verifies the signature, marks the order PAID, creates the invoice number, records the payment and posts to Slack.
+6. The order page shows a printable "Export of Services" invoice with the declaration "SUPPLY MEANT FOR EXPORT UNDER LUT WITHOUT PAYMENT OF IGST", and a reconciliation panel with the Payment Intent, amount, FX rate and match status.
+
+## How it uses Stripe
+
+| Stripe piece | Where it fits |
+| --- | --- |
+| Checkout Sessions API | Creates the payment link in USD, GBP or EUR. Requires the buyer's billing name and address (Stripe India needs these on export payments). Carries the order ID in `client_reference_id` and metadata. |
+| Payment Intents | Created by Checkout. The ID and description appear in the reconciliation panel and tie the payment to the invoice. |
+| Webhooks | `checkout.session.completed` is verified with `stripe.webhooks.constructEvent` on the raw request body. The handler is idempotent, so duplicate deliveries are ignored. |
+| Sessions retrieve API | Fallback that pulls the session from Stripe if the webhook is delayed, then runs the same handler. |
+| Stripe CLI | Forwards events to localhost during development. |
+
+Cards are the default payment method. `sepa_debit` and `ideal` can be tried with `PAYMENT_METHODS=card,sepa_debit,ideal` (EUR only, needs account enablement). The app falls back to card if Stripe rejects them.
 
 ## What is real and what is mocked
 
-Real: Checkout Session in the buyer's currency, signed webhook, idempotent processing, KV persistence.
-Mocked and labelled in the UI: FX rates (1 USD = 83.5 INR), the 3% fee, GSTIN, LUT number, seller details.
-The "FIRC Matched" badge is a simulated reconciliation. Stripe does not issue a FIRC. For India export payouts the settlement advice comes from Stripe's banking partner and the FIRC or e-FIRA from your own AD bank.
-Purpose codes should be confirmed with your bank. P1006 is business and management consultancy, not goods, so the goods option here is P0103.
-Cards are the default. sepa_debit and ideal need EUR and account enablement. Set `PAYMENT_METHODS=card,sepa_debit,ideal` to try them, the app falls back to card on rejection.
+Real: Checkout Sessions in the buyer's currency, the signed webhook, idempotent processing, persistence, Slack messages.
+
+Mocked and labelled in the UI:
+
+- FX rates (1 USD = 83.5 INR, 1 GBP = 105.5 INR, 1 EUR = 90.5 INR) and a flat 3% fee. In production these come from Stripe settlement and balance transaction data.
+- Seller GSTIN, LUT number and address on the invoice.
+- The "FIRC Matched" status. This is a simulated match of invoice, payment and purpose code. Stripe does not issue a FIRC. The settlement advice comes through Stripe's banking partner, and the FIRC or e-FIRA comes from the exporter's own bank.
+
+Purpose codes in the demo (P0802, P1006, P0103) should be confirmed with your bank before real use. This project is a demo and does not give tax or compliance advice.
+
+## Stack
+
+- Next.js (App Router), TypeScript, Tailwind CSS
+- Stripe (test mode)
+- Upstash Redis (the successor to Vercel KV) on Vercel, a local JSON file in development
+- Slack incoming webhooks (optional)
+
+## Run locally
+
+1. Install Node 18.17 or newer and the Stripe CLI, then run `stripe login` and choose a sandbox account.
+2. `npm install`
+3. Copy `.env.example` to `.env.local` and set `STRIPE_SECRET_KEY` (an `sk_test_` key). Live keys are refused.
+4. In one terminal: `stripe listen --forward-to localhost:3000/api/webhooks --events checkout.session.completed`. Put the printed `whsec_...` in `STRIPE_WEBHOOK_SECRET`.
+5. In another terminal: `npm run dev`, then open http://localhost:3000.
+6. Create an order, generate the link and pay with test card `4242 4242 4242 4242`, any future expiry, any CVC and a US address.
+
+Restart `npm run dev` after editing `.env.local`.
+
+## Deploy to Vercel
+
+1. Import the repo in Vercel and set `STRIPE_SECRET_KEY`.
+2. Under Storage, add Upstash for Redis and connect it to the project. This injects `KV_REST_API_URL` and `KV_REST_API_TOKEN`.
+3. In the Stripe Dashboard (sandbox), add a webhook destination at `https://YOUR-APP.vercel.app/api/webhooks` for `checkout.session.completed`.
+4. Add its signing secret to Vercel as `STRIPE_WEBHOOK_SECRET` and redeploy.
+5. Optionally add `SLACK_WEBHOOK_URL`.
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `STRIPE_SECRET_KEY` | Stripe test mode secret key |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret of the webhook endpoint or CLI listener |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Upstash Redis. Leave blank locally to use `.data/store.json` |
+| `SLACK_WEBHOOK_URL` | Optional. Posts "Payment received" and "Reconciliation matched" |
+| `PAYMENT_METHODS` | Optional. Defaults to `card` |
+| `NEXT_PUBLIC_BASE_URL` | Optional. Defaults to the request origin |
+
+## Project structure
+
+```
+src/app/page.tsx                        Dashboard: order form, orders table, live webhook log
+src/app/order/[id]/page.tsx             Printable invoice and reconciliation panel
+src/app/api/orders/route.ts             List orders, create order with pre-flight
+src/app/api/orders/[id]/route.ts        One order and its payment
+src/app/api/orders/[id]/sync/route.ts   Fallback: reconcile from Stripe if the webhook is late
+src/app/api/checkout_sessions/route.ts  Create the Checkout Session
+src/app/api/webhooks/route.ts           Signature-verified webhook handler
+src/lib/compliance.ts                   Pre-flight rules, FX, fee, invoice numbers
+src/lib/payments.ts                     Idempotent paid-session handler
+src/lib/notify.ts                       Slack notifications
+src/lib/store.ts                        Redis store with local file fallback
+src/lib/stripe.ts                       Stripe client, refuses live keys
+```
+
+## Limitations and next steps
+
+- Refund and dispute webhooks.
+- Real FX and fees from Stripe settlement data.
+- Multiple sellers and IECs.
+- Accounting export.
+- Payment Links for recurring clients.
+
+## Author
+
+Vineet Pujari
