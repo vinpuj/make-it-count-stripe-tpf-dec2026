@@ -1,5 +1,6 @@
 import type Stripe from 'stripe';
 import { computeSettlement, invoiceNumberFor, type Currency, type Payment } from './compliance';
+import { paymentReceivedMessage, postSlack, reconciliationMessage } from './notify';
 import { getOrder, getPayment, logEvent, nextSeq, saveOrder, savePayment } from './store';
 
 // Shared by the webhook and by the manual sync route, so both paths give the same result and stay idempotent.
@@ -55,5 +56,12 @@ export async function processPaidSession(session: Stripe.Checkout.Session, sourc
     orderId,
     note: `${source}: PAID ${amountForeign} ${currency}, invoice ${payment.invoiceNumber} generated, FIRC matched`,
   });
+  // Slack notifications run once, on first processing only (duplicates returned earlier).
+  const paidOrder = { ...order, status: 'PAID' as const };
+  const r1 = await postSlack(paymentReceivedMessage(paidOrder, payment));
+  const r2 = await postSlack(reconciliationMessage(paidOrder, payment));
+  if (r1 !== 'skipped') {
+    await logEvent({ at: new Date().toISOString(), type: 'slack', orderId, note: `Slack: payment received ${r1}, reconciliation ${r2}` });
+  }
   return payment;
 }
